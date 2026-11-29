@@ -27,6 +27,7 @@ from omlx.cluster.planner import (
 )
 from omlx.cluster.runtime_optimizations import (
     _agree_across_ranks,
+    _PrefillSendWindow,
     install_runtime_optimizations,
     pipeline_prefill_schedule,
     wait_for_pipeline_peers_on_host,
@@ -349,9 +350,9 @@ def test_sampling_rank_optimization_is_capability_gated_and_restored():
     ) as capabilities:
         assert capabilities["sampling_rank_only"]["active"] is True
         assert capabilities["rank_zero_logits"]["active"] is False
-        assert capabilities["pipeline_prefill_overlap"]["active"] is True, (
-            capabilities["pipeline_prefill_overlap"]["reason"]
-        )
+        assert capabilities["pipeline_prefill_overlap"]["active"] is True, capabilities[
+            "pipeline_prefill_overlap"
+        ]["reason"]
         assert mx.distributed.all_gather is not original_gather
         assert mx.distributed.send is not original_send
         assert _ValidatedPipeline.__call__ is not original_call
@@ -559,8 +560,7 @@ def test_token_all_sum_is_scheduled_after_the_logprob_graph(monkeypatch, group):
 
 def test_pipeline_prefill_schedule_has_equal_fill_and_drain_timeline():
     schedules = [
-        pipeline_prefill_schedule(10, 4, rank=rank, world_size=3)
-        for rank in range(3)
+        pipeline_prefill_schedule(10, 4, rank=rank, world_size=3) for rank in range(3)
     ]
 
     assert {len(schedule) for schedule in schedules} == {5}
@@ -629,9 +629,9 @@ def test_staggered_prompt_queues_and_flushes_every_real_chunk(monkeypatch):
         settings,
         batchable=True,
     ) as capabilities:
-        assert capabilities["pipeline_prefill_overlap"]["active"] is True, (
-            capabilities["pipeline_prefill_overlap"]["reason"]
-        )
+        assert capabilities["pipeline_prefill_overlap"]["active"] is True, capabilities[
+            "pipeline_prefill_overlap"
+        ]["reason"]
         mlx_generate.PromptProcessingBatch.prompt(batch, [list(range(9))])
 
     # The scheduler honours the same eight-token step the memory guard approved,
@@ -765,3 +765,297 @@ def test_non_batchable_model_never_reports_continuous_batching_active():
         assert batching["enabled"] is True
         assert batching["active"] is False
         assert "sequentially" in batching["reason"]
+
+
+def test_prefill_send_window_bounds_inflight_and_drains_fifo():
+    async_ops = []
+    synced_ops = []
+    fake_mx = SimpleNamespace(
+        async_eval=lambda op: async_ops.append(op),
+        eval=lambda op: synced_ops.append(op),
+    )
+    window = _PrefillSendWindow(fake_mx, max_inflight=2)
+
+    window.post("op0", "buf0")
+    window.post("op1", "buf1")
+    assert len(window) == 2
+    assert async_ops == ["op0", "op1"]
+    assert synced_ops == []
+
+    # Posting a 3rd send joins the oldest so at most 2 remain in flight.
+    window.post("op2", "buf2")
+    assert len(window) == 2
+    assert synced_ops == ["op0"]
+
+    window.drain()
+    assert len(window) == 0
+    assert synced_ops == ["op0", "op1", "op2"]
+
+
+def test_staggered_prompt_passes_skip_logits_when_rank_zero_logits_active(monkeypatch):
+    seen_skip_logits = []
+    monkeypatch.setattr(mx.distributed, "send", lambda value, *_a, **_k: value)
+    monkeypatch.setattr(mx.distributed, "all_gather", lambda value, *_a, **_k: value)
+    monkeypatch.setattr(mx.distributed, "all_sum", lambda value, **_k: value * 2)
+    monkeypatch.setattr(mx, "async_eval", lambda *_values: None)
+
+    class _SkipLogitsModel:
+        _omlx_supports_rank_zero_logits = True
+        _omlx_output_vocab_size = 16
+
+        def __init__(self):
+            self.model = _ValidatedPipeline()
+            self.model.pipeline_rank = 1
+
+        def __call__(self, inputs, cache=None, skip_logits=False):
+            seen_skip_logits.append(skip_logits)
+            return self.model(inputs, cache=cache)
+
+    class Cache:
+        state = mx.array([0])
+
+    model = _SkipLogitsModel()
+    batch = SimpleNamespace(
+        uids=["r0"],
+        tokens=[[]],
+        prompt_cache=[Cache()],
+        prefill_step_size=8,
+        model=model,
+    )
+    settings = replace(
+        execution_profile("balanced"),
+        sampling_rank_only=True,
+        async_overlap=True,
+        prefill_step_size=8,
+    )
+    with install_runtime_optimizations(
+        model,
+        _Group(),
+        settings,
+        batchable=True,
+    ):
+        mlx_generate.PromptProcessingBatch.prompt(batch, [list(range(10))])
+
+    assert seen_skip_logits == [True, True]
+
+
+def test_overlapped_batch_prefill_keeps_b1_across_concurrent_prompts_and_drains(
+    monkeypatch,
+):
+    """Concurrent prompts prefill back-to-back at B=1, then merge for batched decode."""
+
+    prefill_batch_sizes = []
+    events = []
+    original_bg_next = mlx_generate.BatchGenerator._next
+    original_bg_remove = mlx_generate.BatchGenerator.remove
+    original_bg_extract = mlx_generate.BatchGenerator.extract_cache
+    original_bg_close = mlx_generate.BatchGenerator.close
+
+    def fake_send(value, dst, **kwargs):
+        events.append(("send", dst, int(value.shape[0]), int(value.shape[1])))
+        return value
+
+    def fake_all_sum(value, **kwargs):
+        if value.dtype == mx.int32 and value.size == 3:
+            return value * 2  # capability vote agreement
+        events.append(("decode_all_sum", int(value.size)))
+        return value
+
+    monkeypatch.setattr(mx.distributed, "send", fake_send)
+    monkeypatch.setattr(mx.distributed, "all_gather", lambda value, **_k: value)
+    monkeypatch.setattr(mx.distributed, "all_sum", fake_all_sum)
+
+    class _TinyKVCache:
+        def __init__(self):
+            self.seen = []
+            self.state = mx.array([0])
+
+        def prepare(self, *, lengths, right_padding):
+            raise AssertionError("B=1 overlapped prefill must not right-pad prompts")
+
+        def finalize(self):
+            raise AssertionError("B=1 overlapped prefill must not right-pad prompts")
+
+        @classmethod
+        def merge(cls, caches):
+            merged = cls()
+            merged.seen = [list(c.seen) for c in caches]
+            return merged
+
+        def extend(self, other):
+            self.seen.extend(other.seen)
+
+        def extract(self, idx):
+            out = _TinyKVCache()
+            out.seen = list(self.seen[idx]) if idx < len(self.seen) else []
+            return out
+
+        def filter(self, keep):
+            self.seen = [self.seen[i] for i in keep if i < len(self.seen)]
+
+    class _TinyPipelineBackbone:
+        pipeline_rank = 1
+        pipeline_size = 2
+
+        def __call__(self, inputs, cache=None):
+            if inputs.shape[1] > 1:
+                prefill_batch_sizes.append(int(inputs.shape[0]))
+                if cache:
+                    cache[0].seen.append(inputs.tolist())
+            hidden = mx.zeros((inputs.shape[0], inputs.shape[1], 8), dtype=mx.float32)
+            if self.pipeline_rank != 0 and self.pipeline_size > 1:
+                hidden = mx.distributed.send(hidden, 0)
+            return mx.distributed.all_gather(hidden)
+
+    class _TinyModel:
+        _omlx_supports_rank_zero_logits = True
+        _omlx_output_vocab_size = 8
+
+        def __init__(self):
+            self.model = _TinyPipelineBackbone()
+
+        def make_cache(self):
+            return [_TinyKVCache()]
+
+        def __call__(self, inputs, cache=None, skip_logits=False):
+            h = self.model(inputs, cache=cache)
+            if skip_logits:
+                return h
+            return mx.zeros((inputs.shape[0], inputs.shape[1], 8), dtype=mx.float32)
+
+    model = _TinyModel()
+    settings = replace(
+        execution_profile("balanced"),
+        sampling_rank_only=True,
+        async_overlap=True,
+        prefill_step_size=4,
+        prompt_concurrency=2,
+        decode_concurrency=2,
+        pipeline_microbatch_size=2,
+    )
+
+    with install_runtime_optimizations(
+        model,
+        _Group(),
+        settings,
+        batchable=True,
+    ) as caps:
+        assert caps["pipeline_prefill_overlap"]["active"] is True, caps[
+            "pipeline_prefill_overlap"
+        ]["reason"]
+        gen = mlx_generate.BatchGenerator(
+            model,
+            stop_tokens=set(),
+            completion_batch_size=2,
+            prefill_batch_size=2,
+            prefill_step_size=4,
+        )
+        # Deliberately mismatched lengths (9 and 5 tokens): B=1 avoids padding!
+        uids = gen.insert([list(range(9)), list(range(100, 105))], [1, 1])
+
+        # Mid-prefill extract_cache must find UIDs while in the B=1 singles queue.
+        pr1, gr1 = gen.next()
+        assert len(pr1) == 1 and pr1[0].uid == uids[0] and gr1 == []
+        extracted = gen.extract_cache(uids)
+        assert set(extracted) == set(uids)
+        assert extracted[uids[0]][1] == [0, 1, 2, 3]
+        assert extracted[uids[1]][1] == []
+
+        got = {}
+        while True:
+            pr, gr = gen.next()
+            if not pr and not gr:
+                break
+            for r in gr:
+                got.setdefault(r.uid, []).append(r.token)
+        gen.close()
+
+    # Every prefill chunk ran at B=1 (2 chunks of 4 for prompt 0, 1 chunk of 4 for prompt 1).
+    assert prefill_batch_sizes == [1, 1, 1]
+    # All 3 B=1 prefill sends happened back-to-back before the first decode all_sum,
+    # followed by merged B=2 decode sends.
+    prefill_sends = [e for e in events if e[0] == "send" and e[3] > 1]
+    decode_sends = [e for e in events if e[0] == "send" and e[3] == 1]
+    decode_idx = next(i for i, e in enumerate(events) if e[0] == "decode_all_sum")
+    assert prefill_sends == [("send", 0, 1, 4)] * 3
+    assert decode_sends == [("send", 0, 2, 1)] * 2
+    assert all(
+        i < decode_idx for i, e in enumerate(events) if e[0] == "send" and e[3] > 1
+    )
+    assert set(got) == set(uids)
+    # Context manager restored BatchGenerator hooks cleanly.
+    assert mlx_generate.BatchGenerator._next is original_bg_next
+    assert mlx_generate.BatchGenerator.remove is original_bg_remove
+    assert mlx_generate.BatchGenerator.extract_cache is original_bg_extract
+    assert mlx_generate.BatchGenerator.close is original_bg_close
+
+
+def test_overlapped_batch_remove_cancels_uid_in_singles_queue(monkeypatch):
+    monkeypatch.setattr(mx.distributed, "send", lambda value, *_a, **_k: value)
+    monkeypatch.setattr(mx.distributed, "all_gather", lambda value, *_a, **_k: value)
+    monkeypatch.setattr(
+        mx.distributed,
+        "all_sum",
+        lambda value, **_k: (
+            value * 2 if value.dtype == mx.int32 and value.size == 3 else value
+        ),
+    )
+
+    class _TinyKVCache:
+        def __init__(self):
+            self.state = mx.array([0])
+
+        @classmethod
+        def merge(cls, caches):
+            return cls()
+
+        def extend(self, other):
+            pass
+
+        def extract(self, idx):
+            return _TinyKVCache()
+
+        def filter(self, keep):
+            pass
+
+    class _TinyModel:
+        _omlx_supports_rank_zero_logits = True
+        _omlx_output_vocab_size = 8
+
+        def __init__(self):
+            self.model = _ValidatedPipeline()
+            self.model.pipeline_rank = 1
+
+        def make_cache(self):
+            return [_TinyKVCache()]
+
+        def __call__(self, inputs, cache=None, skip_logits=False):
+            self.model(inputs, cache=cache)
+            return mx.zeros((inputs.shape[0], inputs.shape[1], 8), dtype=mx.float32)
+
+    settings = replace(
+        execution_profile("balanced"),
+        sampling_rank_only=True,
+        async_overlap=True,
+        prefill_step_size=4,
+        prompt_concurrency=2,
+        decode_concurrency=2,
+        pipeline_microbatch_size=2,
+    )
+    with install_runtime_optimizations(
+        _TinyModel(), _Group(), settings, batchable=True
+    ):
+        gen = mlx_generate.BatchGenerator(
+            _TinyModel(),
+            stop_tokens=set(),
+            completion_batch_size=2,
+            prefill_batch_size=2,
+            prefill_step_size=4,
+        )
+        uids = gen.insert([list(range(9)), list(range(100, 109))], [1, 1])
+        gen.next()  # admits both into _omlx_singles and prefills first chunk of uids[0]
+        removed = gen.remove([uids[1]], return_prompt_caches=True)
+        assert set(removed) == {uids[1]}
+        assert len(gen._omlx_singles) == 1
+        assert gen._omlx_singles[0][0].uids == [uids[0]]
+        gen.close()

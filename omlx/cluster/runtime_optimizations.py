@@ -7,6 +7,8 @@ import importlib
 import inspect
 import math
 import threading
+import time
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -145,7 +147,61 @@ def _supports_pipeline_prompt(prompt_batch: Any) -> tuple[bool, str]:
     )
     if any(token not in source for token in required):
         return False, "MLX-LM prompt loop does not match the validated contract"
-    return True, "validated staggered chunk scheduler and queued inter-stage sends"
+    return (
+        True,
+        "validated staggered chunk scheduler, bounded async send window, and "
+        "cross-prompt single-stream prefill overlap",
+    )
+
+
+DEFAULT_PREFILL_SEND_WINDOW = 2
+
+
+class _PrefillSendWindow:
+    """Bounded FIFO window of asynchronous inter-stage prefill sends.
+
+    Keeping ``(send_op, payload)`` pairs alive until their transport completes
+    prevents premature buffer reuse while JACCL/ring RDMA reads the activation,
+    bounds in-flight boundary memory to ``max_inflight`` chunks, and lets the
+    upstream stage roll straight from chunk ``k`` into chunk ``k + 1`` (and
+    into the next prompt's chunk ``0``) without waiting for the downstream
+    stage to finish computing chunk ``k``.
+    """
+
+    def __init__(
+        self,
+        mx_mod: Any,
+        *,
+        max_inflight: int = DEFAULT_PREFILL_SEND_WINDOW,
+    ) -> None:
+        self._mx = mx_mod
+        self.max_inflight = max(1, int(max_inflight))
+        self._inflight: deque[tuple[Any, Any]] = deque()
+
+    def __len__(self) -> int:
+        return len(self._inflight)
+
+    def post(self, send_op: Any, payload: Any) -> None:
+        self._mx.async_eval(send_op)
+        self._inflight.append((send_op, payload))
+        while len(self._inflight) > self.max_inflight:
+            oldest_op, _ = self._inflight.popleft()
+            self._mx.eval(oldest_op)
+
+    def drain(self) -> None:
+        while self._inflight:
+            oldest_op, _ = self._inflight.popleft()
+            self._mx.eval(oldest_op)
+
+    def clear(self) -> None:
+        self._inflight.clear()
+
+
+def _supports_overlapped_batch_prefill(batch_generator_cls: Any) -> bool:
+    if batch_generator_cls is None:
+        return False
+    required = ("_next", "_make_batch", "remove", "extract_cache", "close")
+    return all(callable(getattr(batch_generator_cls, name, None)) for name in required)
 
 
 @dataclass(frozen=True)
@@ -421,7 +477,24 @@ def install_runtime_optimizations(
     original_prompt = (
         mlx_generate.PromptProcessingBatch.prompt if prefill_active else None
     )
+    batch_generator_cls = getattr(mlx_generate, "BatchGenerator", None)
+    cross_prompt_overlap_active = prefill_active and _supports_overlapped_batch_prefill(
+        batch_generator_cls
+    )
+    original_bg_next = (
+        batch_generator_cls._next if cross_prompt_overlap_active else None
+    )
+    original_bg_remove = (
+        batch_generator_cls.remove if cross_prompt_overlap_active else None
+    )
+    original_bg_extract = (
+        batch_generator_cls.extract_cache if cross_prompt_overlap_active else None
+    )
+    original_bg_close = (
+        batch_generator_cls.close if cross_prompt_overlap_active else None
+    )
     local_state = threading.local()
+    send_window = _PrefillSendWindow(mx, max_inflight=DEFAULT_PREFILL_SEND_WINDOW)
 
     def selective_all_gather(value: Any, *args: Any, **kwargs: Any) -> Any:
         if getattr(local_state, "skip_final_gather", False):
@@ -461,7 +534,7 @@ def install_runtime_optimizations(
         local_state.pending_prefill_sends = []
         for value, args, kwargs in pending:
             sent = original_send(value, *args, **kwargs)
-            mx.async_eval(sent)
+            send_window.post(sent, value)
 
     def staggered_pipeline_prompt(instance: Any, tokens: list[list[int]]) -> None:
         """Pinned PromptProcessingBatch.prompt with pipeline fill/drain."""
@@ -513,35 +586,186 @@ def install_runtime_optimizations(
                     continue
                 local_state.queue_prefill_sends = True
                 try:
-                    instance.model(
-                        tokens_array[:, slot.start : slot.end],
-                        cache=instance.prompt_cache,
-                    )
+                    if rank_zero_logits_active:
+                        instance.model(
+                            tokens_array[:, slot.start : slot.end],
+                            cache=instance.prompt_cache,
+                            skip_logits=True,
+                        )
+                    else:
+                        instance.model(
+                            tokens_array[:, slot.start : slot.end],
+                            cache=instance.prompt_cache,
+                        )
                 finally:
                     local_state.queue_prefill_sends = False
                 flush_prefill_sends()
                 mx.eval([cache.state for cache in instance.prompt_cache])
                 mx.clear_cache()
+        except Exception:
+            send_window.clear()
+            raise
         finally:
             local_state.queue_prefill_sends = False
             # A cancelled/failed prefill must never leak an old activation into
             # the next request.
             local_state.pending_prefill_sends = []
-
         if max_padding > 0:
             for cache in instance.prompt_cache:
                 cache.finalize()
             mx.eval([cache.state for cache in instance.prompt_cache])
             mx.clear_cache()
 
+    def _is_prompt_ready_for_decode(proc: list[Any]) -> bool:
+        segments = proc[0]
+        return len(segments) == 1 and len(segments[0]) == 1
+
+    def overlapped_batch_next(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        """Prefill concurrent prompts one B=1 stream at a time, back-to-back.
+
+        Stock MLX-LM merges concurrent prompts into one ``B > 1`` prompt batch,
+        which forces right-padding on mismatched lengths, doubles activation
+        memory, and disables ``B == 1`` fused prefill kernels (such as GLM-5.3
+        fused KDA/HC prefill). Prefilling each admitted prompt at ``B == 1``
+        while keeping ``send_window`` open across the prompt boundary lets the
+        upstream stage roll straight from prompt ``i``'s final chunk into
+        prompt ``i + 1``'s first chunk with no inter-prompt drain/fill bubble,
+        then merges the completed caches once all admitted prompts reach their
+        final decode token.
+        """
+
+        singles: list[tuple[Any, list[Any]]] = getattr(instance, "_omlx_singles", None)
+        if singles is None:
+            singles = []
+            instance._omlx_singles = singles
+
+        if (
+            not singles
+            and len(instance._generation_batch) == 0
+            and len(instance._prompt_batch) == 0
+            and instance.prefill_batch_size > 1
+            and len(instance._unprocessed_sequences) >= 2
+        ):
+            admit = min(
+                instance.prefill_batch_size,
+                instance.completion_batch_size,
+                len(instance._unprocessed_sequences),
+            )
+            if admit >= 2:
+                for _ in range(admit):
+                    batch = instance._make_batch(1)
+                    proc = instance._currently_processing.pop()
+                    singles.append((batch, proc))
+
+        if singles:
+            target_idx = next(
+                (
+                    idx
+                    for idx, (_, proc) in enumerate(singles)
+                    if not _is_prompt_ready_for_decode(proc)
+                ),
+                None,
+            )
+            if target_idx is not None:
+                batch, proc = singles[target_idx]
+                align = getattr(instance, "_omlx_align_prefill_step", None)
+                if callable(align):
+                    align([(batch.uids[0], proc[0])])
+                response = mlx_generate.PromptProcessingBatch.Response(
+                    batch.uids[0], 0, False, False
+                )
+                segments = proc[0]
+                step = max(1, int(instance.prefill_step_size))
+                batch.prefill_step_size = step
+                take = min(len(segments[0]), step)
+                chunk = segments[0][:take]
+                segments[0] = segments[0][take:]
+                if len(segments[0]) == 0:
+                    segments.pop(0)
+                    response.end_of_segment = True
+                proc[1] += len(chunk)
+                response.progress = (proc[1], proc[2])
+                instance._counters.prompt_tokens += len(chunk)
+                tic = time.perf_counter()
+                batch.prompt([chunk])
+                instance._counters.prompt_time += time.perf_counter() - tic
+                return [response], []
+
+            # Every admitted single-stream prompt has reached its final token.
+            # Drain in-flight prefill sends before merging caches and issuing
+            # the first decode collective.
+            send_window.drain()
+            for batch, proc in singles:
+                instance._prompt_batch.extend(batch)
+                instance._currently_processing.append(proc)
+            singles.clear()
+
+        return original_bg_next(instance, *args, **kwargs)
+
+    def overlapped_batch_extract_cache(instance: Any, uids: Any) -> dict[Any, Any]:
+        singles: list[tuple[Any, list[Any]]] = getattr(instance, "_omlx_singles", ())
+        if not singles:
+            return original_bg_extract(instance, uids)
+        uid_set = set(uids)
+        results: dict[Any, Any] = {}
+        remaining: list[Any] = []
+        by_uid = {batch.uids[0]: batch for batch, _ in singles}
+        for uid in uids:
+            batch = by_uid.get(uid)
+            if batch is not None and uid in uid_set:
+                results[uid] = (batch.extract_cache(0), batch.tokens[0])
+            else:
+                remaining.append(uid)
+        if remaining:
+            results.update(original_bg_extract(instance, remaining))
+        return results
+
+    def overlapped_batch_remove(
+        instance: Any, uids: Any, return_prompt_caches: bool = False
+    ) -> dict[Any, Any]:
+        singles: list[tuple[Any, list[Any]]] = getattr(instance, "_omlx_singles", None)
+        if not singles:
+            send_window.drain()
+            return original_bg_remove(
+                instance, uids, return_prompt_caches=return_prompt_caches
+            )
+        uid_list = list(uids)
+        uid_set = set(uid_list)
+        single_uids = {batch.uids[0] for batch, _ in singles}
+        hit = uid_set & single_uids
+        if not hit:
+            return original_bg_remove(
+                instance, uid_list, return_prompt_caches=return_prompt_caches
+            )
+        send_window.drain()
+        caches: dict[Any, Any] = {}
+        if return_prompt_caches:
+            caches = overlapped_batch_extract_cache(instance, uid_list)
+        instance._omlx_singles = [
+            (batch, proc) for batch, proc in singles if batch.uids[0] not in hit
+        ]
+        remaining = [uid for uid in uid_list if uid not in hit]
+        if remaining:
+            other = original_bg_remove(instance, remaining, return_prompt_caches=False)
+            if return_prompt_caches and other:
+                caches.update(other)
+        return caches
+
+    def overlapped_batch_close(instance: Any) -> Any:
+        send_window.drain()
+        singles = getattr(instance, "_omlx_singles", None)
+        if singles is not None:
+            singles.clear()
+        return original_bg_close(instance)
+
     def coordinator_generation_step(instance: Any) -> Any:
         """Pinned GenerationBatch._step with one token collective per batch."""
 
+        send_window.drain()
         instance._current_tokens = instance._next_tokens
         instance._current_logprobs = instance._next_logprobs
         inputs = instance._current_tokens
         coordinator = int(group.rank()) == 0
-
         if coordinator or not rank_zero_logits_active:
             logits = instance.model(inputs[:, None], cache=instance.prompt_cache)
             logits = logits[:, -1, :]
@@ -632,9 +856,20 @@ def install_runtime_optimizations(
     mlx_generate.GenerationBatch._step = coordinator_generation_step
     if prefill_active:
         mlx_generate.PromptProcessingBatch.prompt = staggered_pipeline_prompt
+    if cross_prompt_overlap_active:
+        batch_generator_cls._next = overlapped_batch_next
+        batch_generator_cls.extract_cache = overlapped_batch_extract_cache
+        batch_generator_cls.remove = overlapped_batch_remove
+        batch_generator_cls.close = overlapped_batch_close
     try:
         yield capabilities
     finally:
+        send_window.drain()
+        if cross_prompt_overlap_active:
+            batch_generator_cls._next = original_bg_next
+            batch_generator_cls.extract_cache = original_bg_extract
+            batch_generator_cls.remove = original_bg_remove
+            batch_generator_cls.close = original_bg_close
         if original_prompt is not None:
             mlx_generate.PromptProcessingBatch.prompt = original_prompt
         mlx_generate.GenerationBatch._step = original_generation_step
